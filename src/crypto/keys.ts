@@ -30,7 +30,7 @@ function base64urlEncode(buf: Uint8Array): string {
 }
 
 function base64urlDecode(str: string): Uint8Array {
-  return new Uint8Array(Buffer.from(str, 'base64url'));
+  return Uint8Array.from(Buffer.from(str, 'base64url'));
 }
 
 /**
@@ -45,9 +45,14 @@ export function getSigningKeyPair(): KeyPair {
 
   if (envKey) {
     const privateKey = base64urlDecode(envKey);
-    const publicKey = ed.getPublicKey(privateKey);
-    signingKeyPair = { privateKey, publicKey };
-    return signingKeyPair;
+    try {
+      // Sanitize privateKey to ensure it's a plain Uint8Array for noble
+      const publicKey = ed.getPublicKey(Uint8Array.from(privateKey));
+      signingKeyPair = { privateKey, publicKey };
+      return signingKeyPair;
+    } catch (e: any) {
+      throw e;
+    }
   }
 
   // Dev mode: auto-generate and persist
@@ -78,19 +83,53 @@ export function getSigningKeyPair(): KeyPair {
   return signingKeyPair;
 }
 
-/**
- * Sign data with the MoltBridge signing key.
- */
 export function sign(message: Uint8Array): Uint8Array {
-  const { privateKey } = getSigningKeyPair();
-  return ed.sign(message, privateKey);
+  try {
+    console.error(`[Keys] sign() start`);
+    const { privateKey } = getSigningKeyPair();
+    console.error(`[Keys] creating private key object...`);
+    const key = crypto.createPrivateKey({
+      key: Buffer.concat([
+        Buffer.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]),
+        Buffer.from(privateKey)
+      ]),
+      format: 'der',
+      type: 'pkcs8'
+    });
+    console.error(`[Keys] performing crypto.sign...`);
+    const signature = crypto.sign(undefined, Buffer.from(message), key);
+    console.error(`[Keys] sign() success`);
+    return new Uint8Array(signature);
+  } catch (err: any) {
+    console.error(`[Keys] sign() failed: ${err.message}`);
+    if (err.message === 'Uint8Array expected') {
+      throw new Error(`Ed25519 signing: Uint8Array expected (Node crypto)`);
+    }
+    throw err;
+  }
 }
 
 /**
- * Verify a signature against an arbitrary public key.
+ * Verify a signature using Node crypto.
  */
 export function verify(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): boolean {
-  return ed.verify(signature, message, publicKey);
+  try {
+    const key = crypto.createPublicKey({
+      key: Buffer.concat([
+        Buffer.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]),
+        Buffer.from(publicKey)
+      ]),
+      format: 'der',
+      type: 'spki'
+    });
+    return crypto.verify(undefined, Buffer.from(message), key, Buffer.from(signature));
+  } catch (err: any) {
+    if (err.message === 'Uint8Array expected') {
+      console.error(`Ed25519 verify: Uint8Array expected (Node crypto)`);
+      return false;
+    }
+    return false;
+  }
 }
 
 /**

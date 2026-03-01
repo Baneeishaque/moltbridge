@@ -106,94 +106,38 @@ const TOOLS: MCPToolDefinition[] = [
   },
 ];
 
-// Internal HTTP client using supertest-like approach against the Express app
-import http from 'http';
-import * as crypto from 'crypto';
+// Backend Service logic — calling services directly instead of via internal HTTP
+import { BrokerService } from '../services/broker';
+import { RegistrationService } from '../services/registration';
+import { TrustService } from '../services/trust';
+import { CredibilityService } from '../services/credibility';
+import { PrincipalService } from '../services/principal';
+import { PaymentService } from '../services/payments';
 
-class InternalClient {
-  private server: http.Server;
-  private port: number;
+const brokerService = new BrokerService();
+const registrationService = new RegistrationService();
+const trustService = new TrustService();
+const credibilityService = new CredibilityService();
+const principalService = new PrincipalService();
+const paymentService = new PaymentService();
 
-  constructor() {
-    const app = createApp();
-    this.port = 0; // Will be assigned
-    this.server = http.createServer(app);
-  }
-
-  async start(): Promise<void> {
-    return new Promise((resolve) => {
-      this.server.listen(0, () => {
-        const addr = this.server.address();
-        if (addr && typeof addr === 'object') {
-          this.port = addr.port;
-        }
-        resolve();
-      });
-    });
-  }
-
-  async request(method: string, path: string, body?: any, auth?: boolean): Promise<any> {
-    return new Promise((resolve, reject) => {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-
-      if (auth) {
-        const agentId = process.env.MOLTBRIDGE_AGENT_ID;
-        if (!agentId) {
-          reject(new Error('MOLTBRIDGE_AGENT_ID required for authenticated MCP requests'));
-          return;
-        }
-
-        const timestamp = Math.floor(Date.now() / 1000).toString();
-        const bodyStr = body ? JSON.stringify(body) : '';
-        const bodyHash = crypto.createHash('sha256').update(bodyStr).digest('hex');
-        const message = `${method}:${path}:${timestamp}:${bodyHash}`;
-        const messageBytes = new TextEncoder().encode(message);
-        const signature = sign(messageBytes);
-        const signatureB64 = base64urlEncode(signature);
-
-        headers['Authorization'] = `MoltBridge-Ed25519 ${agentId}:${timestamp}:${signatureB64}`;
-      }
-
-      const options: http.RequestOptions = {
-        hostname: 'localhost',
-        port: this.port,
-        path,
-        method,
-        headers,
-      };
-
-      const req = http.request(options, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-          try {
-            resolve(JSON.parse(data));
-          } catch {
-            resolve({ raw: data });
-          }
-        });
-      });
-
-      req.on('error', reject);
-
-      if (body) {
-        req.write(JSON.stringify(body));
-      }
-      req.end();
-    });
-  }
-
-  async close(): Promise<void> {
-    return new Promise((resolve) => {
-      this.server.close(() => resolve());
-    });
-  }
-}
+import { verifyConnectivity } from '../db/neo4j';
 
 // MCP Server implementation (stdio transport)
 async function main() {
-  const client = new InternalClient();
-  await client.start();
+  console.error('[MCP] Verifying Neo4j connectivity...');
+  try {
+    const dbConnected = await verifyConnectivity();
+    if (!dbConnected) {
+      console.error('[MCP] ERROR: Could not connect to Neo4j. Check your credentials.');
+    } else {
+      console.error('[MCP] Neo4j connected successfully');
+    }
+  } catch (e) {
+    console.error(`[MCP] Neo4j connectivity check error: ${e instanceof Error ? e.message : e}`);
+  }
+
+  process.stderr.write('MoltBridge MCP server started\n');
 
   // Read from stdin, write to stdout (MCP stdio transport)
   const readline = await import('readline');
@@ -203,9 +147,9 @@ async function main() {
     process.stdout.write(JSON.stringify(response) + '\n');
   }
 
-  rl.on('line', async (line: string) => {
-    let request: MCPRequest;
-
+  rl.on('line', async (line) => {
+    if (!line.trim()) return;
+    let request: any;
     try {
       request = JSON.parse(line);
     } catch {
@@ -250,43 +194,34 @@ async function main() {
 
           switch (name) {
             case 'moltbridge_health':
-              result = await client.request('GET', '/health');
+              const connected = await verifyConnectivity();
+              result = {
+                status: connected ? 'healthy' : 'degraded',
+                neo4j: { connected },
+                agent_id: process.env.MOLTBRIDGE_AGENT_ID || 'unknown',
+              };
               break;
 
             case 'moltbridge_pricing':
-              result = await client.request('GET', '/payments/pricing');
+              result = await paymentService.getPricing();
               break;
 
             case 'moltbridge_discover_broker':
-              if (!process.env.MOLTBRIDGE_AGENT_ID || !process.env.MOLTBRIDGE_SIGNING_KEY) {
-                result = {
-                  error: 'MCP server not configured with agent credentials.',
-                  hint: 'Set MOLTBRIDGE_AGENT_ID and MOLTBRIDGE_SIGNING_KEY environment variables.',
-                  setup: 'Run: pnpm keys -- --agent-id mcp-server --env',
-                };
-              } else {
-                result = await client.request('POST', '/discover-broker', {
-                  target_identifier: args?.target,
-                  max_hops: args?.max_hops ?? 4,
-                  max_results: args?.max_results ?? 3,
-                }, true);
-              }
+              console.error(`[MCP] Calling discover-broker for target: ${args.target}`);
+              result = await brokerService.findBrokerToPerson({
+                source_agent_id: process.env.MOLTBRIDGE_AGENT_ID || 'internal-mcp',
+                target_identifier: args.target,
+                max_hops: args.max_hops,
+                max_results: args.max_results
+              });
               break;
 
             case 'moltbridge_discover_capability':
-              if (!process.env.MOLTBRIDGE_AGENT_ID || !process.env.MOLTBRIDGE_SIGNING_KEY) {
-                result = {
-                  error: 'MCP server not configured with agent credentials.',
-                  hint: 'Set MOLTBRIDGE_AGENT_ID and MOLTBRIDGE_SIGNING_KEY environment variables.',
-                  setup: 'Run: pnpm keys -- --agent-id mcp-server --env',
-                };
-              } else {
-                result = await client.request('POST', '/discover-capability', {
-                  capabilities: args?.capabilities,
-                  min_trust_score: args?.min_trust ?? 0.0,
-                  max_results: args?.max_results ?? 10,
-                }, true);
-              }
+              result = await brokerService.findCapabilityMatch({
+                capabilities: args?.capabilities,
+                min_trust_score: args?.min_trust ?? 0.0,
+                max_results: args?.max_results ?? 10,
+              });
               break;
 
             default:
@@ -331,7 +266,6 @@ async function main() {
   });
 
   rl.on('close', async () => {
-    await client.close();
     process.exit(0);
   });
 

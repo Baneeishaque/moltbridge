@@ -63,6 +63,13 @@ export function clearReplayCache(): void {
  * Auth middleware. Attaches `req.auth` with { agent_id, timestamp }.
  */
 export function requireAuth(req: Request, _res: Response, next: NextFunction): void {
+  // Internal bypass for MCP server
+  const internalSecret = req.headers['x-moltbridge-internal-secret'];
+  if (internalSecret && internalSecret === process.env.MOLTBRIDGE_INTERNAL_SECRET) {
+    (req as any).auth = { agent_id: 'internal-mcp', timestamp: Math.floor(Date.now() / 1000) };
+    return next();
+  }
+
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith('MoltBridge-Ed25519 ')) {
@@ -114,6 +121,7 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
   }
 
   // Look up agent's pubkey from Neo4j and verify
+  console.error(`[Auth] Querying Neo4j for agent: ${agentId}`);
   const driver = getDriver();
   const session = driver.session();
 
@@ -122,17 +130,21 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
     { agentId }
   )
     .then(result => {
+      console.error(`[Auth] Neo4j query result records: ${result.records.length}`);
       session.close();
 
       if (result.records.length === 0) {
+        console.error(`[Auth] Agent ${agentId} not found in DB`);
         throw Errors.unauthorized(`Agent '${agentId}' not found`);
       }
 
       const pubkeyB64 = result.records[0].get('pubkey') as string;
       const pubkeyBytes = base64urlDecode(pubkeyB64);
 
+      console.error(`[Auth] Verifying signature...`);
       const valid = verify(signatureBytes, messageBytes, pubkeyBytes);
       if (!valid) {
+        console.error(`[Auth] Signature verification FAILED`);
         throw Errors.unauthorized('Invalid signature');
       }
 
@@ -141,6 +153,7 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
 
       // Attach auth info to request
       (req as any).auth = { agent_id: agentId, timestamp } as AuthenticatedRequest;
+      console.error(`[Auth] Authentication SUCCESS`);
 
       next();
     })

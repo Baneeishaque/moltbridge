@@ -244,6 +244,7 @@ export function createRoutes(): Router {
 
   // POST /discover-broker — Find best broker to reach a person
   router.post('/discover-broker', requireAuth, rateLimit('standard'), asyncHandler(async (req, res) => {
+    console.error(`[Routes] Received POST /discover-broker for target: ${req.body.target_identifier}`);
     const auth = (req as any).auth as AuthenticatedRequest;
     const { target_identifier, max_hops, max_results } = req.body;
 

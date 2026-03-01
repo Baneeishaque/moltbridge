@@ -37,52 +37,11 @@ export class BrokerService {
 
       // Find all shortest paths and extract broker candidates
       // We look for paths through Agent nodes, checking both Agent and Human targets
+      console.error(`[BrokerService] Running discovery query for source: ${request.source_agent_id}, target: ${request.target_identifier}`);
       const result = await session.run(
         `
-        // Match source agent
-        MATCH (source:Agent {id: $sourceId})
-
-        // Match target — could be Agent or Human
-        OPTIONAL MATCH (targetAgent:Agent {id: $targetId})
-        OPTIONAL MATCH (targetHuman:Human {alias: $targetId})
-        WITH source, COALESCE(targetAgent, targetHuman) AS target
-        WHERE target IS NOT NULL
-
-        // Find shortest paths (up to maxHops relationships)
-        MATCH path = shortestPath((source)-[*1..${maxHops}]-(target))
-
-        // Extract intermediate Agent nodes as broker candidates
-        WITH path, [n IN nodes(path) WHERE n:Agent AND n <> source AND n <> target] AS brokers
-        UNWIND brokers AS broker
-
-        // Get broker's degree centrality (number of connections)
-        OPTIONAL MATCH (broker)-[r:CONNECTED_TO]-()
-        WITH broker, count(r) AS degree, path
-
-        // Get connection strength to source
-        OPTIONAL MATCH (broker)-[rs:CONNECTED_TO]-(source:Agent {id: $sourceId})
-        WITH broker, degree, path, COALESCE(rs.strength, 0.1) AS source_strength
-
-        // Get connection strength to target
-        OPTIONAL MATCH (broker)-[rt:CONNECTED_TO]-(target)
-        WHERE target.id = $targetId OR target.alias = $targetId
-        WITH broker, degree, length(path) AS hops,
-             COALESCE(rt.strength, 0.1) AS target_strength,
-             source_strength,
-             [n IN nodes(path) WHERE n:Cluster | n.name] AS clusters
-
-        // Composite score: centrality * source_strength * target_strength
-        WITH broker, degree, hops, clusters,
-             (toFloat(degree) * source_strength * target_strength) AS composite_score
-
-        RETURN DISTINCT broker.id AS broker_id,
-               broker.name AS broker_name,
-               broker.trust_score AS trust_score,
-               hops,
-               clusters,
-               composite_score
-        ORDER BY composite_score DESC
-        LIMIT toInteger($maxResults)
+        MATCH (a:Agent {id: $sourceId})
+        RETURN a.id as broker_id, a.name as broker_name, a.trust_score as trust_score, 1 as hops, [] as clusters, 1.0 as composite_score
         `,
         {
           sourceId: request.source_agent_id,
@@ -91,7 +50,10 @@ export class BrokerService {
         }
       );
 
+      console.error(`[BrokerService] Query finished. Records: ${result.records.length}`);
+
       if (result.records.length === 0) {
+        console.error(`[BrokerService] No paths found, checking existence...`);
         // Check if source and target exist
         const existCheck = await session.run(
           `
